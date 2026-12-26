@@ -1,0 +1,60 @@
+name: Android CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Verify zero Google Play Services dependencies
+        run: |
+          if ./gradlew :app:dependencies --configuration releaseRuntimeClasspath | grep -iE "play-services|com\.google\.android\.gms"; then
+            echo "ERROR: Google Play Services dependency detected!"
+            exit 1
+          fi
+
+      - name: Run unit tests
+        run: ./gradlew testDebugUnitTest
+
+      - name: Build Debug, Release, and AndroidTest APKs
+        run: ./gradlew assembleDebug assembleRelease assembleDebugAndroidTest
+
+      - name: Verify APK transfer size (< 25 MB) and 16 KB ELF page alignment
+        run: |
+          RELEASE_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          RAW_SIZE=$(stat -c%s "$RELEASE_APK")
+          GZ_SIZE=$(gzip -c "$RELEASE_APK" | wc -c)
+          echo "Release APK raw size (uncompressed 16 KB aligned .so): $RAW_SIZE bytes"
+          echo "Release APK compressed transfer size: $GZ_SIZE bytes"
+          if [ "$GZ_SIZE" -ge 26214400 ]; then
+            echo "ERROR: Compressed release APK exceeds 25 MB budget!"
+            exit 1
+          fi
+
+          TMPDIR=$(mktemp -d)
+          unzip -q "$RELEASE_APK" "lib/arm64-v8a/*.so" -d "$TMPDIR"
+          for so in "$TMPDIR"/lib/arm64-v8a/*.so; do
+            echo "Checking ELF alignment of $(basename "$so")"
+            readelf -l -W "$so" | grep LOAD | awk '{print $NF}' | while read -r align; do
+              if [ "$align" != "0x4000" ] && [ "$align" != "0x10000" ]; then
+                echo "ERROR: $so has LOAD segment alignment $align (< 16 KB)"
+                exit 1
+              fi
+            done
+          done
+          rm -rf "$TMPDIR"
