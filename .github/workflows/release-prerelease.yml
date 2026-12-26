@@ -1,0 +1,122 @@
+name: Publish Pre-Release APK
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Pre-release tag (e.g. v1.0.0-alpha.1)"
+        required: true
+        default: "v1.0.0-alpha.1"
+
+permissions:
+  contents: write
+
+jobs:
+  build-sign-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run unit tests
+        run: ./gradlew testDebugUnitTest
+
+      - name: Build release APK
+        run: ./gradlew assembleRelease
+
+      - name: Align (16 KB) and sign installable APK
+        id: sign
+        env:
+          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+          export PATH="$BUILD_TOOLS_DIR:$PATH"
+
+          KEYSTORE="$RUNNER_TEMP/tono-prerelease.jks"
+          PASS="tono-prerelease-2026"
+          ALIAS="tono-prerelease"
+
+          keytool -genkeypair -v \
+            -keystore "$KEYSTORE" \
+            -storepass "$PASS" \
+            -keypass "$PASS" \
+            -alias "$ALIAS" \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Tono Pre-Release, OU=Android, O=Tono, L=Jakarta, C=ID"
+
+          UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          ALIGNED_APK="$RUNNER_TEMP/tono-aligned.apk"
+          SIGNED_APK="$RUNNER_TEMP/Tono-${TAG_NAME}-arm64-v8a-signed.apk"
+
+          zipalign -f -P 16 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+          apksigner sign \
+            --ks "$KEYSTORE" \
+            --ks-pass "pass:$PASS" \
+            --ks-key-alias "$ALIAS" \
+            --key-pass "pass:$PASS" \
+            --v1-signing-enabled false \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$SIGNED_APK" \
+            "$ALIGNED_APK"
+
+          apksigner verify --verbose "$SIGNED_APK"
+          zipalign -c -P 16 4 "$SIGNED_APK"
+
+          SHA256=$(sha256sum "$SIGNED_APK" | awk '{print $1}')
+          echo "apk_path=$SIGNED_APK" >> "$GITHUB_OUTPUT"
+          echo "apk_name=$(basename "$SIGNED_APK")" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+          echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Upload signed APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tono-signed-prerelease-apk
+          path: ${{ steps.sign.outputs.apk_path }}
+
+      - name: Publish GitHub Pre-Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.sign.outputs.tag_name }}"
+          APK="${{ steps.sign.outputs.apk_path }}"
+          SHA="${{ steps.sign.outputs.sha256 }}"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --clobber
+          else
+            gh release create "$TAG" "$APK" \
+              --prerelease \
+              --title "Tono ${TAG} (Pre-Release)" \
+              --notes "$(cat <<EOF
+          ### Tono — Offline Audio Memo & Tone Triage (\`${TAG}\`)
+
+          Signed, installable Android Native pre-release APK (\`arm64-v8a\`, Android 12+ / \`minSdk 31\`, 16 KB ELF page-aligned, zero Google Play Services).
+
+          #### What's Included
+          - **On-Device Single-Pass Triage**: MediaPipe Decision Maker (\`tasks-decision:1.5.0\`) + **EmbeddingGemma 2 (740M, Apache 2.0)** downloaded on first launch (485 MB resumable HTTP \`Range\` download with SHA-256 verification).
+          - **16 kHz Mono PCM Recording**: Live amplitude waveform, automatic 15–30s silence-valley chunking, local \`.wav\` storage & playback.
+          - **Confidence-Gated Review**: Low-confidence (\`< 0.50\`) memos display a **Needs Review** pill with 1-tap top-2 candidate confirmation/override.
+          - **Low-RAM Safeguards**: Automatic \`decisionMaker.close()\` on background transitions and \`< 6 GB\` RAM warning banner.
+
+          #### Verification
+          - **ABI**: \`arm64-v8a\` (16 KB ELF & \`zipalign -P 16\` verified)
+          - **Signing**: APK Signature Scheme v3 (self-signed pre-release certificate)
+          - **SHA-256**: \`${SHA}\`
+          EOF
+          )"
+          fi
